@@ -190,7 +190,11 @@ def get_state_changes(old_list: list[LocalGame], new_list: list[LocalGame]) -> l
     result: list[LocalGame] = []
 
     result.extend(LocalGame(gid, LocalGameState.None_) for gid in old_dict.keys() - new_dict.keys())
-    result.extend(lg for lg in new_list if lg.game_id in new_dict.keys() - old_dict.keys())
+    # Galaxy asks for the play time of every announced game, so a new one is announced only if it is installed.
+    result.extend(
+        lg for lg in new_list
+        if lg.game_id not in old_dict and lg.local_game_state != LocalGameState.None_
+    )
     result.extend(
         LocalGame(gid, new_dict[gid])
         for gid in new_dict.keys() & old_dict.keys()

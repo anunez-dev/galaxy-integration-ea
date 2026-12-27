@@ -164,6 +164,8 @@ class Local(Base):
     async def test_changes_are_seen_with_an_expired_token(self):
         await self.state(); self.install(); self.h._access_token = jwt(time.time() - 5); self.p._local_game_manager._local_games_last_update = 0; self.p.tick(); await asyncio.sleep(.3)
         self.p.update_local_game_status.assert_called_once()
+    async def test_games_that_are_not_installed_are_not_announced(self):
+        self.p.tick(); await asyncio.sleep(.3); self.p.update_local_game_status.assert_not_called()
     async def test_scan_in_progress_does_not_report_an_empty_list(self):
         self.install(); real = lm.update_local_games
         with patch.object(lm, 'update_local_games', lambda s: time.sleep(.2) or real(s)): self.p.tick(); await asyncio.sleep(.05); self.assertEqual(await self.state(), LS.Installed)
