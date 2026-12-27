@@ -288,6 +288,70 @@ else:
                 logger.exception("Failed to get information for PID=%s", pid)
 
 
+def get_install_check(offer_id: str, offers: dict) -> str | None:
+    """Some editions have no install check of their own; another edition of the same game does."""
+    def own_check(data: Any) -> str | None:
+        return data.get("installCheckOverride") or data.get("executePathOverride") if isinstance(data, dict) else None
+
+    offer = offers.get(offer_id)
+    if check := own_check(offer):
+        return check
+    slug = offer.get("gameSlug") if isinstance(offer, dict) else None
+    if not slug:
+        return None
+    return next((
+        check for data in list(offers.values())
+        if isinstance(data, dict) and data.get("gameSlug") == slug and (check := own_check(data))
+    ), None)
+
+
+def find_installation(game_data: dict, check: str | None) -> str | None:
+    """Returns the folder of the game, or None if it is not installed."""
+    if not check:
+        return None
+    if not check.startswith("["):
+        if os.path.isfile(check):
+            return os.path.dirname(check)
+        return check if os.path.isdir(check) else None
+
+    parsed = parse_registry_expression(check)
+    if not parsed:
+        return None
+    hive, key_path, value_name, tail = parsed
+    base = (RegistryManager.get_registry_value(hive, key_path, value_name) or "").strip().strip('"')
+    if not base or not os.path.exists(base):
+        return None
+    folder = base if os.path.isdir(base) else os.path.dirname(base)
+    if not tail or not os.path.isdir(base) or os.path.exists(os.path.join(base, tail)):
+        return folder
+    # The checked file can be renamed by an update. A leftover folder without any launcher is not a game.
+    launcher = ManifestResolver(game_data).resolve_install_path(check)
+    return folder if launcher and os.path.isfile(launcher) else None
+
+
+def _folder_prefix(folder: str) -> str:
+    return os.path.normcase(os.path.abspath(folder)).rstrip("\\/") + os.sep
+
+
+def is_running_from(folder: str, processes: list[str]) -> bool:
+    prefix = _folder_prefix(folder)
+    if os.path.dirname(prefix.rstrip(os.sep)) == prefix.rstrip(os.sep) or len(prefix) <= 3:
+        return False  # A drive root would match everything.
+    installer = prefix + "__installer" + os.sep
+    return any(exe.startswith(prefix) and not exe.startswith(installer) for exe in processes)
+
+
+def folder_size(folder: str) -> int:
+    total = 0
+    for root, _, files in os.walk(folder):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                continue
+    return total
+
+
 def update_local_games(self) -> list[LocalGame]:
     # Wait for the first library snapshot to identify current offer IDs.
     owned_game_ids = self.cache_manager.owned_game_ids
@@ -295,41 +359,26 @@ def update_local_games(self) -> list[LocalGame]:
         return []
     local_games: list[LocalGame] = []
     installation_keys: dict[str, tuple[str, str]] = {}
-    running_exes = {os.path.basename(exe).lower() for _, exe in process_iter() if exe}
+    processes = [os.path.normcase(exe) for _, exe in process_iter() if exe]
+    # This runs in a worker thread while the event loop can add offers.
+    offers = dict(self._offer_id_cache)
 
-    for offer_id, game_data in self._offer_id_cache.items():
+    for offer_id, game_data in offers.items():
         if not isinstance(game_data, dict) or "displayName" not in game_data:
             continue
 
         state = LocalGameState.None_
-        install_path = None
+        try:
+            folder = find_installation(game_data, get_install_check(offer_id, offers))
+        except Exception as e:
+            logger.warning("Install check of %s failed: %s", offer_id, repr(e))
+            folder = None
 
-        raw_check = game_data.get("installCheckOverride") or game_data.get("executePathOverride")
-        if raw_check:
-            base_path = get_install_path_from_xml(game_data, raw_check)
-            logger.info(
-                "[install-check] %s (%s) | override=%r | resolved=%r | exists=%s",
-                game_data.get("displayName", "?"), offer_id,
-                raw_check, base_path,
-                os.path.exists(base_path) if base_path else "N/A",
-            )
-            if base_path and os.path.isfile(base_path):
-                install_path = base_path
-            elif base_path:
-                install_path = GamePathResolver.find_executable_in_directory(base_path) or base_path
-            else:
-                install_path = raw_check
-
-        if install_path and os.path.exists(install_path):
+        if folder:
             state = LocalGameState.Installed
-            if os.path.basename(install_path).lower() in running_exes:
+            if is_running_from(folder, processes):
                 state |= LocalGameState.Running
-            display_name = game_data["displayName"]
-            if isinstance(display_name, str) and display_name.strip():
-                installation_keys[offer_id] = (
-                    display_name.casefold().strip(),
-                    os.path.normcase(os.path.abspath(install_path)),
-                )
+            installation_keys[offer_id] = (str(game_data["displayName"]).casefold().strip(), _folder_prefix(folder))
 
         local_games.append(LocalGame(offer_id, state))
 

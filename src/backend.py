@@ -22,6 +22,29 @@ BATCH_SIZE: Final = 100
 _API_HOST: Final = "https://service-aggregation-layer.juno.ea.com/graphql"
 
 
+# Compared without underscores, in lower case.
+_EXTRA_CONTENT_TYPES: Final = {"addon", "expansion", "dlc", "extracontent"}
+
+
+def is_extra_content(content_type: str | None) -> bool:
+    return (content_type or "").replace("_", "").replace(" ", "").lower() in _EXTRA_CONTENT_TYPES
+
+
+def _dig(response: Any, *path: str) -> Any:
+    node = response
+    for key in path:
+        node = node.get(key) if isinstance(node, dict) else None
+        if node is None:
+            errors = response.get("errors") if isinstance(response, dict) else None
+            logger.error("EA response has no '%s', errors: %s", ".".join(path), errors)
+            raise UnknownBackendResponse()
+    return node
+
+
+def _records(items: Any) -> list[Json]:
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
 def _parse_ea_timestamp(ts: str) -> Timestamp:
     dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
     return Timestamp(int(dt.timestamp()))
@@ -112,25 +135,19 @@ _SUBSCRIPTIONS_URL: Final = f"{_API_HOST}?query={quote(_SUBSCRIPTIONS_QUERY)}"
 class EABackendClient:
     def __init__(self, http_client):
         self._http_client = http_client
+        # Offers that EA describes as add-ons, so that callers can tell them from missing ones.
+        self.extra_content_ids: set[str] = set()
 
     async def get_identity(self) -> tuple[str, str, str]:
         pid_response = await self._http_client.get(_IDENTITY_URL)
 
-        try:
-            player = pid_response["data"]["me"]["player"]
-            return str(player["pd"]), str(player["psd"]), str(player["displayName"])
-        except (AttributeError, KeyError) as e:
-            logger.exception("Can not parse backend response: %s, error %s", pid_response, repr(e))
-            raise UnknownBackendResponse()
+        player = _dig(pid_response, "data", "me", "player")
+        return str(_dig(player, "pd")), str(_dig(player, "psd")), str(player.get("displayName") or "")
 
     async def get_entitlements(self) -> list[Json]:
         response = await self._http_client.get(_ENTITLEMENTS_URL)
 
-        try:
-            return response["data"]["me"]["ownedGameProducts"]["items"]
-        except (ValueError, KeyError) as e:
-            logger.exception("Can not parse backend response: %s, error %s", response, repr(e))
-            raise UnknownBackendResponse()
+        return _records(_dig(response, "data", "me", "ownedGameProducts", "items"))
 
     async def get_offers(self, offer_ids: list[str]) -> dict[str, Json]:
         ids_json = json.dumps(offer_ids)
@@ -155,8 +172,11 @@ class EABackendClient:
             if errors:
                 logger.warning("GraphQL errors in get_offers: %s", errors)
 
+            if not data:
+                raise ValueError("Response has no data")
+
             legacy_offers = data.get("legacyOffers") or []
-            game_products = (data.get("gameProducts") or {}).get("items", [])
+            game_products = (data.get("gameProducts") or {}).get("items") or []
 
             by_origin_offer: dict[str, Json] = {}
             by_product_id: dict[str, Json] = {}
@@ -185,15 +205,16 @@ class EABackendClient:
                     or {}
                 )
 
-                display_type = legacy_offer.get("displayType", "").replace("_", "").lower()
-                game_type = (product.get("baseItem") or {}).get("gameType", "").lower() if product else ""
+                display_type = legacy_offer.get("displayType")
+                game_type = (product.get("baseItem") or {}).get("gameType")
 
-                if display_type in {"addon", "expansion", "dlc"} or game_type in {"extra_content", "expansion"}:
+                if is_extra_content(display_type) or is_extra_content(game_type):
+                    self.extra_content_ids.add(offer_id)
                     logger.debug("Offer %s filtered out as DLC (displayType=%s gameType=%s)", offer_id, display_type, game_type)
                     continue
 
-                if not legacy_offer.get("displayName"):
-                    legacy_offer["displayName"] = (product.get("name") if product else None) or f"Unknown Game ({offer_id})"
+                name = (legacy_offer.get("displayName") or product.get("name") or "").strip()
+                legacy_offer["displayName"] = name or f"Unknown Game ({offer_id})"
 
                 if product and product.get("gameSlug"):
                     legacy_offer["gameSlug"] = product["gameSlug"]
@@ -201,7 +222,7 @@ class EABackendClient:
                 if product:
                     legacy_offer["game_product"] = product
 
-                result[product.get("originOfferId") or offer_id if product else offer_id] = legacy_offer
+                result[offer_id] = legacy_offer
 
             # Preserve native games that do not have an offer entry.
             for p in game_products:
@@ -211,24 +232,24 @@ class EABackendClient:
                 pid = p.get("id")
                 target_id = oid or pid
 
-                if not target_id or target_id in result:
+                if not target_id or target_id in result or target_id in self.extra_content_ids:
                     continue
 
-                game_type = (p.get("baseItem") or {}).get("gameType", "").lower()
-                if game_type in {"extra_content", "expansion", "dlc"}:
+                if is_extra_content((p.get("baseItem") or {}).get("gameType")):
+                    self.extra_content_ids.add(target_id)
                     continue
 
                 # Build a synthetic offer record that plugin.py can process.
                 result[target_id] = {
                     "offerId": target_id,
-                    "displayName": p.get("name") or f"Unknown Game ({target_id})",
+                    "displayName": (p.get("name") or "").strip() or f"Unknown Game ({target_id})",
                     "gameSlug": p.get("gameSlug"),
                     "game_product": p
                 }
 
             return result
         except Exception as e:
-            logger.exception("Can not parse backend response: %s, error %s", response, repr(e))
+            logger.exception("Can not parse the offers: %s", repr(e))
             raise UnknownBackendResponse()
 
     async def get_achievements(
@@ -238,42 +259,24 @@ class EABackendClient:
         url = f"{_API_HOST}?query={quote(query)}"
         response = await self._http_client.get(url)
 
-        def parser(json_data: Json) -> list[Achievement]:
-            achievements: list[Achievement] = []
-            try:
-                for achievement in json_data["achievements"]:
-                    if achievement.get("awardCount") == 1:
-                        achievements.append(
-                            Achievement(
-                                achievement_id=achievement["id"],
-                                achievement_name=achievement["name"],
-                                unlock_time=_parse_ea_timestamp(achievement["date"]),
-                            )
-                        )
-            except KeyError as e:
-                logger.exception("Can not parse achievements from backend response %s", repr(e))
-                raise UnknownBackendResponse()
-            return achievements
+        all_achievements: list[Achievement] = []
+        achievement_set_id: str | None = None
+        sets = _dig(response, "data").get("achievements")
+        if sets is None:
+            _dig(response, "data", "achievements")
 
-        try:
-            achievement_sets = response["data"]["achievements"]
-            if not achievement_sets:
-                return None, []
-
-            all_achievements: list[Achievement] = []
-            achievement_set_id: str | None = None
-
-            for achievement_set in achievement_sets:
-                if isinstance(achievement_set, dict) and "id" in achievement_set and not achievement_set_id:
-                    achievement_set_id = achievement_set["id"]
-                if isinstance(achievement_set, dict):
-                    all_achievements.extend(parser(achievement_set))
-
-            return achievement_set_id, all_achievements
-
-        except (ValueError, KeyError) as e:
-            logger.exception("Can not parse achievements from backend response %s", repr(e))
-            raise UnknownBackendResponse()
+        for achievement_set in _records(sets):
+            achievement_set_id = achievement_set_id or achievement_set.get("id")
+            for achievement in _records(achievement_set.get("achievements")):
+                if not achievement.get("awardCount") or not achievement.get("id"):
+                    continue
+                all_achievements.append(Achievement(
+                    # Galaxy needs a date; one unknown date must not discard the others.
+                    unlock_time=_parse_ea_last_played_time(achievement.get("date")) or Timestamp(0),
+                    achievement_id=str(achievement["id"]),
+                    achievement_name=achievement.get("name"),
+                ))
+        return achievement_set_id, all_achievements
 
     async def get_game_time(self, game_slug: GameSlug | list[GameSlug]) -> tuple[int, int | None]:
         slugs = [game_slug] if not isinstance(game_slug, list) else game_slug
@@ -281,86 +284,60 @@ class EABackendClient:
         url = f"{_API_HOST}?query={quote(query)}"
         response = await self._http_client.get(url)
 
+        items = _records((_dig(response, "data", "me").get("recentGames") or {}).get("items"))
+        if not items:
+            return 0, None
         try:
-            items = response["data"]["me"]["recentGames"]["items"]
-            if not items:
-                return 0, None
-
-            total_play_time = round(int(items[0]["totalPlayTimeSeconds"]) / 60)
-            last_played_time = _parse_ea_last_played_time(items[0].get("lastSessionEndDate"))
-            return total_play_time, last_played_time
-
-        except (AttributeError, ValueError, KeyError) as e:
-            logger.exception("Can not parse backend response: %s, %s", response, repr(e))
+            total_play_time = round(int(items[0].get("totalPlayTimeSeconds") or 0) / 60)
+        except (TypeError, ValueError):
             raise UnknownBackendResponse()
+        return total_play_time, _parse_ea_last_played_time(items[0].get("lastSessionEndDate"))
 
-    async def get_friends(self) -> dict[str, tuple[str, str]]:
+    async def get_friends(self) -> dict[str, tuple[str, str | None]]:
         response = await self._http_client.get(_FRIENDS_URL)
 
-        try:
-            return {
-                user_json["player"]["pd"]: (
-                    user_json["player"]["displayName"],
-                    user_json["player"]["avatar"]["large"]["path"],
-                )
-                for user_json in response["data"]["me"]["friends"]["items"]
-            }
-        except (AttributeError, KeyError):
-            logger.exception("Can not parse backend response: %s", response)
-            raise UnknownBackendResponse()
+        friends: dict[str, tuple[str, str | None]] = {}
+        for item in _records(_dig(response, "data", "me", "friends", "items")):
+            player = item.get("player") or {}
+            if not player.get("pd") or not player.get("displayName"):
+                continue
+            avatar = ((player.get("avatar") or {}).get("large") or {}).get("path")
+            friends[str(player["pd"])] = (str(player["displayName"]), avatar or None)
+        return friends
 
     async def get_lastplayed_games(self, game_slugs: list[GameSlug]) -> dict[GameSlug, Timestamp]:
-        query = f"query{{me{{recentGames(gameSlugs:{json.dumps(game_slugs)}){{items{{gameSlug lastSessionEndDate}}}}}}}}"
-        response = await self._http_client.get(f"{_API_HOST}?query={quote(query)}")
-
-        try:
-            me = response.get("data", {}).get("me", {})
-            recent_games = me.get("recentGames")
-            if not recent_games:
-                logger.info("no data in recentGames: %s", response)
-                return {}
-            items = recent_games.get("items", [])
-            if not items:
-                logger.info("No recent games found in the response: %s", response)
-                return {}
-            last_played = {}
-            for game in items:
-                if "gameSlug" not in game:
-                    continue
+        last_played: dict[GameSlug, Timestamp] = {}
+        # The query travels in the URL, so its length has to stay bounded.
+        for start in range(0, len(game_slugs), 50):
+            chunk = json.dumps(game_slugs[start:start + 50])
+            query = f"query{{me{{recentGames(gameSlugs:{chunk}){{items{{gameSlug lastSessionEndDate}}}}}}}}"
+            response = await self._http_client.get(f"{_API_HOST}?query={quote(query)}")
+            for game in _records((_dig(response, "data", "me").get("recentGames") or {}).get("items")):
                 timestamp = _parse_ea_last_played_time(game.get("lastSessionEndDate"))
-                if timestamp is not None:
+                if game.get("gameSlug") and timestamp is not None:
                     last_played[GameSlug(game["gameSlug"])] = timestamp
-            return last_played
-        except Exception:
-            logger.exception("Can not parse backend response in get_lastplayed_games: %s", response)
-            return {}
+        return last_played
 
     async def _get_active_subscription(self, sub_json: Json) -> Subscription | None:
-        try:
-            if sub_json and sub_json["status"].startswith("ACTIVE"):
-                return Subscription(
-                    subscription_name=sub_json["level"].lower(),
-                    end_time=_parse_ea_timestamp(sub_json["end"]),
-                )
-            logger.debug("Subscription status is not 'ACTIVE': %s", sub_json)
+        if not str(sub_json.get("status") or "").startswith("ACTIVE"):
             return None
-        except (ValueError, KeyError) as e:
-            logger.exception("Quack ! Seems like there's an issue involving subscriptions: %s, error %s", sub_json, repr(e))
-            raise UnknownBackendResponse()
+        return Subscription(
+            subscription_name=str(sub_json.get("level") or "").lower(),
+            end_time=_parse_ea_last_played_time(sub_json.get("end")),
+        )
 
     async def _get_subscription_uris(self) -> list[Json]:
         response = await self._http_client.get(_SUBSCRIPTIONS_URL)
-        try:
-            return response["data"]["me"]["subscriptions"]
-        except (ValueError, KeyError) as e:
-            logger.exception("Can not parse backend response while getting subs uri: %s, error %s", response, repr(e))
-            raise UnknownBackendResponse()
+        # Accounts that never subscribed can get null here.
+        return _records(_dig(response, "data", "me").get("subscriptions"))
 
     async def get_active_subscription(self) -> Subscription | None:
         for sub in await self._get_subscription_uris():
             user_sub = await self._get_active_subscription(sub)
-            if user_sub:
+            if user_sub and user_sub.subscription_name in ("standard", "premium"):
                 return user_sub
+            if user_sub:
+                logger.warning("Unknown subscription level: %s", user_sub.subscription_name)
         return None
 
     async def get_user_subscriptions(self) -> list[Subscription]:
@@ -370,12 +347,8 @@ class EABackendClient:
         }
         user_sub = await self.get_active_subscription()
         if user_sub:
-            try:
-                subs[user_sub.subscription_name].owned = True
-                subs[user_sub.subscription_name].end_time = user_sub.end_time
-            except (ValueError, KeyError) as e:
-                logger.exception("Unknown subscription tier, error %s", repr(e))
-                raise UnknownBackendResponse()
+            subs[user_sub.subscription_name].owned = True
+            subs[user_sub.subscription_name].end_time = user_sub.end_time
         return [subs["standard"], subs["premium"]]
 
     async def get_games_in_subscription(self, tier: str) -> list[SubscriptionGame]:
@@ -392,7 +365,8 @@ class EABackendClient:
         response = await self._http_client.get(url)
 
         try:
-            slugs = [game["slug"] for game in response["data"]["gameSearch"]["items"]]
+            slugs = [game["slug"] for game in _records(_dig(response, "data", "gameSearch", "items")) if game.get("slug")]
+            seen: set[str] = set()
             subscription_games: list[SubscriptionGame] = []
 
             for i in range(0, len(slugs), BATCH_SIZE):
@@ -426,21 +400,23 @@ class EABackendClient:
                 url = f"{_API_HOST}?query={quote(query)}"
                 games_batch = await self._http_client.get(url)
 
-                for game in games_batch.get("data", {}).get("games", {}).get("items", []):
-                    for game_product in game.get("products", {}).get("items", []):
-                        if game_product.get("trialDetails"):
+                for game in _records(_dig(games_batch, "data", "games", "items")):
+                    for game_product in _records((game.get("products") or {}).get("items")):
+                        offer_id = game_product.get("originOfferId")
+                        if not offer_id or offer_id in seen or game_product.get("trialDetails"):
                             continue
                         if self._match_subscription_tier(game_product, tier):
+                            seen.add(offer_id)
                             subscription_games.append(
                                 SubscriptionGame(
-                                    game_title=game_product.get("name"),
-                                    game_id=(game_product.get("originOfferId") or "") + "@subscription",
+                                    game_title=(game_product.get("name") or "").strip() or offer_id,
+                                    game_id=offer_id + "@subscription",
                                 )
                             )
 
             return subscription_games
         except (ValueError, KeyError) as e:
-            logger.exception("Can not parse backend response while getting subs games: %s, error %s", response, repr(e))
+            logger.exception("Can not parse the subscription games: %s", repr(e))
             raise UnknownBackendResponse()
 
     def _match_subscription_tier(self, product: Json, tier: str) -> bool:

@@ -4,7 +4,6 @@ import logging
 import time
 import asyncio
 import random
-import re
 
 import aiohttp
 from aiohttp import ClientSession, CookieJar, ClientTimeout
@@ -25,7 +24,7 @@ _USER_AGENTS = [
 ]
 _ua_index = 0
 
-_GQL_OP_RE = re.compile(r'(?:query|mutation)\s+(\w+)')
+_TOKEN_URL = "https://accounts.ea.com/connect/token"
 
 
 class CustomCookieJar(CookieJar):
@@ -56,7 +55,6 @@ class AuthenticatedHttpClient(HttpClient):
         self._last_access_token_success: int | None = None
         self._access_token_expires_at: int | None = None
         self._token_lock = asyncio.Lock()
-        self._refreshing_token = False
 
         self._static_headers = {
             "x-client-id": "EAX-JUNO-CLIENT",
@@ -73,9 +71,6 @@ class AuthenticatedHttpClient(HttpClient):
             headers=self._get_default_headers(),
         )
 
-        self._request_cache:     dict = {}
-        self._cache_timestamps:  dict = {}
-        self._cache_expiry:      int  = 300
 
     def set_auth_lost_callback(self, cb):       self._auth_lost_callback   = cb
     def set_save_lats_callback(self, cb):       self._save_lats_callback   = cb
@@ -83,7 +78,10 @@ class AuthenticatedHttpClient(HttpClient):
     def set_cookies_updated_callback(self, cb): self._cookie_jar.set_cookies_updated_callback(cb)
 
     def load_lats_from_cache(self, value: str | None):
-        self._last_access_token_success = int(value) if value else None
+        try:
+            self._last_access_token_success = int(value) if value else None
+        except (TypeError, ValueError):
+            self._last_access_token_success = None
 
     def is_authenticated(self) -> bool:
         return self._access_token is not None
@@ -144,58 +142,60 @@ class AuthenticatedHttpClient(HttpClient):
                 "redirect_uri": "qrc:///html/login_successful.html",
                 "code":         code,
             }
-            try:
-                async with self._session.post(
-                    "https://accounts.ea.com/connect/token",
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                    data=params,
-                ) as resp:
-                    resp.raise_for_status()
-                    data = await resp.json()
-            except aiohttp.ClientError as e:
-                raise NetworkError(f"Token exchange network error: {e}")
-            except Exception as e:
-                raise BackendError(f"Token exchange error: {e}")
-
-            if "access_token" not in data or "refresh_token" not in data:
+            data = await self._request_token(params)
+            if "refresh_token" not in data:
                 raise BackendError("Token exchange: invalid response")
 
             self._store_token_data(data)
-            if self._save_tokens_callback and not self._refreshing_token:
+            if self._save_tokens_callback:
                 self._save_tokens_callback(self._access_token, self._refresh_token)
             logger.info("Token exchange successful")
             return self._access_token, self._refresh_token
 
-    async def _refresh_access_token(self, refresh_token: str):
+    async def _request_token(self, params: dict) -> dict:
+        """AccessDenied means that EA rejected the grant; any other error says nothing about the session."""
+        try:
+            async with self._session.post(
+                _TOKEN_URL,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=params,
+            ) as resp:
+                if resp.status in (400, 401):
+                    raise AccessDenied(f"Token request rejected with status {resp.status}")
+                if resp.status >= 400:
+                    raise BackendError(f"Token request failed with status {resp.status}")
+                data = await resp.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            raise NetworkError(f"Token request network error: {type(e).__name__}")
+        except ValueError:
+            raise BackendError("Token request: response is not JSON")
+        if not isinstance(data, dict) or not data.get("access_token"):
+            raise BackendError("Token request: invalid response")
+        return data
+
+    async def _refresh_access_token(self, refresh_token: str | None = None, rejected_token: str | None = None):
+        """rejected_token: the access token that failed. If another request already replaced it, there is nothing to do."""
         async with self._token_lock:
+            if rejected_token is not None and self._access_token not in (None, rejected_token):
+                return self._access_token, self._refresh_token
+            # The token may have been rotated while waiting for the lock.
+            refresh_token = self._refresh_token or refresh_token
             if not refresh_token:
                 raise AuthenticationRequired("No refresh token")
-            self._refreshing_token = True
             try:
-                async with self._session.post(
-                    "https://accounts.ea.com/connect/token",
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                    data={
-                        "client_id":     self._client_id,
-                        "client_secret": self._client_secret,
-                        "grant_type":    "refresh_token",
-                        "refresh_token": refresh_token,
-                    },
-                ) as resp:
-                    resp.raise_for_status()
-                    data = await resp.json()
-            except aiohttp.ClientError as e:
-                raise NetworkError(f"Token refresh network error: {e}")
-            except Exception as e:
+                data = await self._request_token({
+                    "client_id":     self._client_id,
+                    "client_secret": self._client_secret,
+                    "grant_type":    "refresh_token",
+                    "refresh_token": refresh_token,
+                    "token_format":  "JWS",
+                })
+            except AccessDenied:
                 self._access_token = self._refresh_token = None
+                self._access_token_expires_at = None
                 if self._auth_lost_callback:
                     self._auth_lost_callback()
-                raise AccessDenied(f"Token refresh failed: {e}")
-            finally:
-                self._refreshing_token = False
-
-            if "access_token" not in data:
-                raise BackendError("Token refresh: invalid response")
+                raise
             self._store_token_data(data)
             if self._save_tokens_callback:
                 self._save_tokens_callback(self._access_token, self._refresh_token)
@@ -204,7 +204,7 @@ class AuthenticatedHttpClient(HttpClient):
 
     def _store_token_data(self, data: dict):
         self._access_token  = data["access_token"]
-        self._refresh_token = data.get("refresh_token", self._refresh_token)
+        self._refresh_token = data.get("refresh_token") or self._refresh_token
         expires_in = data.get("expires_in")
         now = int(time.time())
         if isinstance(expires_in, (int, float)):
@@ -214,70 +214,71 @@ class AuthenticatedHttpClient(HttpClient):
             self._access_token_expires_at = (exp - 60) if exp else None
         self._save_lats()
 
+    async def _renew_rejected_token(self, token: str | None):
+        try:
+            await self._refresh_access_token(rejected_token=token)
+        except AccessDenied as e:
+            raise AuthenticationRequired(str(e))
+
     async def _request(self, method: str, url: str, *args, **kwargs) -> dict:
-        label = f"{method} {url}"
-        jbody = kwargs.get("json")
-        if isinstance(jbody, dict) and "query" in jbody:
-            m = _GQL_OP_RE.search(jbody["query"])
-            if m:
-                label = f"{method} {url} [{m.group(1)}]"
+        # The query string is left out of the log: it is long and contains the persona id.
+        label = f"{method} {url.split('?', 1)[0]}"
+        base_headers = kwargs.pop("headers", None) or {}
 
-        cache_key = None
-        if method.upper() == "GET":
-            cache_key = f"{url}:{kwargs.get('params', '')}"
-            if cache_key in self._request_cache:
-                if time.time() - self._cache_timestamps[cache_key] < self._cache_expiry:
-                    logger.debug("Cache hit: %s", url)
-                    return self._request_cache[cache_key]
+        if self._refresh_token and not self.is_access_token_valid():
+            await self._renew_rejected_token(self._access_token)
 
-        headers = kwargs.setdefault("headers", {})
-        headers.update(self._get_default_headers())
-
-        last_exc = None
-        for attempt in range(1, MAX_RETRIES + 1):
+        renewed = False
+        last_exc: Exception | None = None
+        attempt = 0
+        while attempt < MAX_RETRIES:
+            attempt += 1
+            token = self._access_token
+            wait = RETRY_BACKOFF ** attempt
             try:
-                async with self._session.request(method, url, *args, **kwargs) as resp:
-                    resp.raise_for_status()
-                    result = await resp.json()
-                    if cache_key is not None:
-                        self._request_cache[cache_key]    = result
-                        self._cache_timestamps[cache_key] = time.time()
-                    return result
-
-            except aiohttp.ClientResponseError as e:
-                last_exc = e
-                if e.status == 401:
-                    if self._refresh_token and attempt < MAX_RETRIES:
-                        try:
-                            await self._refresh_access_token(self._refresh_token)
-                            headers.update(self._get_default_headers())
+                async with self._session.request(
+                    method, url, *args, headers={**base_headers, **self._get_default_headers()}, **kwargs
+                ) as resp:
+                    result = None
+                    if resp.status < 400:
+                        result = await resp.json(content_type=None)
+                    if resp.status == 401 or self._is_unauthenticated(result):
+                        if self._refresh_token and not renewed:
+                            renewed = True
+                            attempt -= 1
+                            await self._renew_rejected_token(token)
                             continue
-                        except Exception as re_err:
-                            raise AuthenticationRequired(str(re_err))
-                    raise AuthenticationRequired("401 Unauthorized")
-                if e.status >= 500:
-                    wait = RETRY_BACKOFF ** attempt
-                    logger.warning("%s — server error %d, retry %d/%d in %.1fs",
-                                   label, e.status, attempt, MAX_RETRIES, wait)
-                    await asyncio.sleep(wait)
-                    continue
-                raise
+                        raise AuthenticationRequired("401 Unauthorized")
+                    if resp.status == 403:
+                        raise AccessDenied("403 Forbidden")
+                    if resp.status == 429 or resp.status >= 500:
+                        last_exc = BackendError(f"Server error {resp.status}")
+                        retry_after = resp.headers.get("Retry-After", "")
+                        if retry_after.isdigit():
+                            wait = min(max(wait, int(retry_after)), 10)
+                    elif resp.status >= 400:
+                        raise BackendError(f"Request rejected with status {resp.status}")
+                    else:
+                        return result
+            except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as e:
+                last_exc = NetworkError(f"{type(e).__name__}: {e}")
+            except ValueError:
+                last_exc = BackendError("Response is not JSON")
 
-            except (aiohttp.ClientConnectionError, OSError, asyncio.TimeoutError) as e:
-                last_exc = e
-                wait = RETRY_BACKOFF ** attempt
-                logger.warning("%s — %s, retry %d/%d in %.1fs",
-                               label, type(e).__name__, attempt, MAX_RETRIES, wait)
+            logger.warning("%s - %s, attempt %d/%d", label, last_exc, attempt, MAX_RETRIES)
+            if attempt < MAX_RETRIES:
                 await asyncio.sleep(wait)
 
-            except aiohttp.ClientError as e:
-                raise NetworkError(str(e))
-            except Exception as e:
-                raise BackendError(str(e))
+        raise last_exc or BackendError("Request failed")
 
-        if isinstance(last_exc, asyncio.TimeoutError):
-            raise NetworkError("Request timed out after retries")
-        raise BackendError(f"Request failed after {MAX_RETRIES} retries: {last_exc}")
+    @staticmethod
+    def _is_unauthenticated(result) -> bool:
+        if not isinstance(result, dict):
+            return False
+        return any(
+            isinstance(e, dict) and (e.get("extensions") or {}).get("code") == "UNAUTHENTICATED"
+            for e in result.get("errors") or []
+        )
 
     async def get(self, url, *args, **kwargs):
         return await self._request("GET", url, *args, **kwargs)
@@ -291,10 +292,6 @@ class AuthenticatedHttpClient(HttpClient):
                 self._cookie_jar.update_cookies(cookies)
             except Exception as e:
                 logger.warning("Failed to apply cookies: %s", e)
-
-    def clear_cache(self):
-        self._request_cache.clear()
-        self._cache_timestamps.clear()
 
     async def close(self):
         if self._session and not self._session.closed:

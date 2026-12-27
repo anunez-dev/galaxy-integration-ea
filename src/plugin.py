@@ -59,7 +59,7 @@ OFFERS_FETCH_BATCH_SIZE = 16
 FRIENDS_IMPORT_RETRY_DELAYS = (0, 1.5, 3)
 
 from galaxy.api.consts import LicenseType, Platform
-from galaxy.api.errors import AuthenticationRequired, BackendError, UnknownBackendResponse, UnknownError
+from galaxy.api.errors import AccessDenied, AuthenticationRequired, BackendError, UnknownBackendResponse, UnknownError
 from galaxy.api.plugin import create_and_run_plugin, Plugin
 from galaxy.api.types import (
     Achievement, Authentication, UserInfo, UserPresence, PresenceState, Game, GameTime, LicenseInfo, LocalGame,
@@ -68,18 +68,11 @@ from galaxy.api.types import (
 
 from backend import (
     MasterTitleId, OfferId, EABackendClient, Timestamp, AchievementSet, Json, GameSlug,
-    normalize_last_played_time,
+    is_extra_content, normalize_last_played_time,
 )
 from http_client import AuthenticatedHttpClient
-from ea_device_sign import prime_device_cache, build_device_token, decode_jwt_user
-from lgames_manifests import (
-    RegistryManager,
-    local_game_status,
-    parse_total_size,
-    update_local_games,
-    parse_registry_expression,
-    resolve_registry_expression,
-)
+from ea_device_sign import build_device_token, decode_jwt_user
+from lgames_manifests import find_installation, folder_size, get_install_check, local_game_status, update_local_games
 from uri_scheme_handler import is_uri_handler_installed
 from version import __version__
 
@@ -102,7 +95,7 @@ MultiplayerId = NewType("MultiplayerId", str)
 GameId = NewType("GameId", str)
 
 class AchievementsImportContext(NamedTuple):
-    owned_games: dict[GameSlug, AchievementSet]
+    owned_games: dict[OfferId, AchievementSet]
     achievements: dict[AchievementSet, list[Achievement]]
 
 
@@ -138,7 +131,8 @@ class AuthenticationManager:
         from urllib.parse import quote
 
         try:
-            pc_sign = build_device_token()
+            # Queries the hardware through PowerShell, which takes seconds.
+            pc_sign = await asyncio.get_running_loop().run_in_executor(None, build_device_token)
         except Exception as e:
             logger.error("Failed to generate PC sign: %s", e)
             pc_sign = ""
@@ -172,7 +166,7 @@ class AuthenticationManager:
                 f"&pc_sign={pc_sign}&display=junoClient/login&locale=en_US"
                 f"&redirect_uri={redirect_uri}"
             ),
-            "end_uri_regex": "qrc:/html/login_successful.html.*"
+            "end_uri_regex": r"qrc:/+html/login_successful\.html.*"
         }
         return NextStep("web_session", params, js=LOGIN_JS)
 
@@ -186,15 +180,14 @@ class AuthenticationManager:
     async def get_identity(self) -> tuple[str, str, str]:
         token = getattr(self.http_client, "_access_token", None)
         if token:
-            try:
-                self._user_id, self._persona_id, user_name = decode_jwt_user(token)
-                logger.info("Identity obtained from JWT: %s", user_name)
-                return self._user_id, self._persona_id, user_name
-            except Exception as e:
-                logger.warning("JWT extraction failed: %s", e)
+            user_id, persona_id, user_name = decode_jwt_user(token)
+            if user_id and persona_id and user_name:
+                self._user_id, self._persona_id = user_id, persona_id
+                logger.info("Identity obtained from JWT")
+                return user_id, persona_id, user_name
 
         self._user_id, self._persona_id, user_name = await self.backend_client.get_identity()
-        logger.info("Identity obtained from backend: %s", user_name)
+        logger.info("Identity obtained from backend")
         return self._user_id, self._persona_id, user_name
 
 
@@ -204,6 +197,8 @@ class CacheManager:
         self._game_time_cache: dict[OfferId, GameTime] = {}
         self._offer_id_cache: dict[OfferId, Json] = {}
         self.owned_game_ids: set[str] | None = None
+        # Offers received from EA since the plugin started; the rest come from the previous session.
+        self.fresh_offers: set[OfferId] = set()
 
     @property
     def game_time_cache(self) -> dict[OfferId, GameTime]:
@@ -231,6 +226,7 @@ class LocalGameManager:
         self._local_games: list[LocalGame] = []
         self._local_games_last_update = 0
         self._local_games_update_in_progress = False
+        self.scan_lock = asyncio.Lock()
 
     def update_local_games(self):
         return update_local_games(self)
@@ -253,8 +249,9 @@ class OriginPlugin(Plugin):
     def __init__(self, reader, writer, token):
         super().__init__(Platform.Origin, __version__, reader, writer, token)
 
+        self._authenticating = False
         self._http_client = AuthenticatedHttpClient()
-        self._http_client.set_auth_lost_callback(self.lost_authentication)
+        self._http_client.set_auth_lost_callback(self._on_auth_lost)
         self._http_client.set_cookies_updated_callback(self._update_stored_cookies)
         self._http_client.set_save_lats_callback(self._save_lats)
         self._http_client.set_save_tokens_callback(self._store_tokens)
@@ -274,6 +271,11 @@ class OriginPlugin(Plugin):
         self._prefetch_task: asyncio.Task | None = None
         self._friends_cache: list[UserInfo] = []
 
+    def _on_auth_lost(self):
+        # While authenticating, the answer to Galaxy is the login window itself.
+        if not self._authenticating:
+            self.lost_authentication()
+
     def _schedule_offers_prefetch(self):
         if self._prefetch_task is None or self._prefetch_task.done():
             self._prefetch_task = asyncio.create_task(self._prefetch_offers_background())
@@ -285,8 +287,9 @@ class OriginPlugin(Plugin):
         now = int(time.time())
         if now - self._last_offers_prefetch < 60:
             return
-        if not self._auth_manager.is_authenticated() or not self._http_client.is_access_token_valid():
+        if not self._auth_manager.is_authenticated():
             return
+        self._last_offers_prefetch = now
 
         await asyncio.sleep(2)
         try:
@@ -294,7 +297,6 @@ class OriginPlugin(Plugin):
             offer_ids = [OfferId(e["id"]) for e in entitlements if e.get("id")]
             if offer_ids:
                 await self._get_offers(offer_ids)
-            self._last_offers_prefetch = now
         except Exception as e:
             logger.debug("Background offers prefetch failed: %s", e)
 
@@ -341,36 +343,30 @@ class OriginPlugin(Plugin):
         if refresh_token:
             self._http_client._refresh_token = refresh_token
 
-        if access_token and self._http_client.is_access_token_valid():
+        if access_token or refresh_token:
+            self._authenticating = True
             try:
-                user_id, persona_id, user_name = await self._auth_manager.get_identity()
-                self._schedule_offers_prefetch()
-                return Authentication(user_id, user_name)
-            except Exception as e:
-                logger.info("Stored access token invalid, trying refresh: %s", e)
-
-        if refresh_token:
-            try:
-                await self._force_refresh_access_token()
-                user_id, persona_id, user_name = await self._auth_manager.get_identity()
-                self._schedule_offers_prefetch()
-                return Authentication(user_id, user_name)
-            except Exception as e:
-                logger.info("Refresh token failed, starting fresh auth: %s", e)
+                if not self._http_client.is_access_token_valid():
+                    await self._http_client._refresh_access_token(refresh_token)
+                return await self._finish_authentication()
+            except (AccessDenied, AuthenticationRequired) as e:
+                # Any other error (no network, EA is down) goes to Galaxy, which keeps the session and retries.
+                logger.info("The stored session is no longer valid: %s", repr(e))
+            finally:
+                self._authenticating = False
 
         logger.info("Starting new authentication flow")
         return await self._auth_manager.begin_auth_flow()
 
-    async def _force_refresh_access_token(self):
-        try:
-            refresh_token = self._http_client._refresh_token
-            if not refresh_token:
-                raise AuthenticationRequired("Refresh token is unavailable")
-            await self._http_client._refresh_access_token(refresh_token)
-        except Exception as e:
-            logger.error("Token refresh failed: %s", e)
-            self.lost_authentication()
-            raise AuthenticationRequired("Failed to refresh access token")
+    async def _finish_authentication(self) -> Authentication:
+        user_id, _, user_name = await self._auth_manager.get_identity()
+        if self.persistent_cache.get("owner") not in (None, user_id):
+            self._cache_manager.owned_game_ids = None
+            self._offer_id_cache = {}
+            self._game_time_cache = {}
+        self.persistent_cache["owner"] = user_id
+        self._schedule_offers_prefetch()
+        return Authentication(user_id, user_name)
 
     def _store_tokens(self, access_token, refresh_token):
         try:
@@ -409,9 +405,16 @@ class OriginPlugin(Plugin):
             logger.error("EA login callback did not contain a code: %s", error)
             raise AuthenticationRequired(f"Login failed: {error}")
 
-        user_id, persona_id, user_name = await self._auth_manager.authenticate_with_code(code)
-        self._schedule_offers_prefetch()
-        return Authentication(user_id, user_name)
+        await self._http_client._exchange_auth_code_for_token(code)
+        return await self._finish_authentication()
+
+    def _save_caches(self):
+        """Lets the next start show installed games and launch them before EA answers."""
+        owned = self._cache_manager.owned_game_ids
+        self.persistent_cache["offers"] = json.dumps(self._offer_id_cache)
+        self.persistent_cache["game_time"] = json.dumps({k: dataclasses.asdict(v) for k, v in self._game_time_cache.items()})
+        self.persistent_cache["owned_games"] = json.dumps(sorted(owned) if owned is not None else None)
+        self.push_cache()
 
     @staticmethod
     def _offer_id_from_game_id(game_id: str) -> OfferId:
@@ -421,11 +424,11 @@ class OriginPlugin(Plugin):
         offers: dict[OfferId, Json] = {}
         missing: list[OfferId] = []
 
-        cache_healed = self.persistent_cache.get("cache_healed_v2") == "true"
+        fresh = self._cache_manager.fresh_offers
 
         for oid in offer_ids:
-            cached = self._offer_id_cache.get(oid) if cache_healed else None
-            if cached and isinstance(cached, dict):
+            cached = self._offer_id_cache.get(oid)
+            if cached and oid in fresh:
                 offers[oid] = cached
             else:
                 missing.append(oid)
@@ -458,23 +461,23 @@ class OriginPlugin(Plugin):
             for key, offer in batch.items():
                 if not isinstance(offer, dict):
                     continue
-                oid = OfferId(offer.get("offerId") or offer.get("originOfferId") or key)
+                oid = OfferId(offer.get("offerId") or key)
                 offers[oid] = offer
+                fresh.add(oid)
                 self._offer_id_cache[oid] = offer
 
-        if not cache_healed:
-            self.persistent_cache["cache_healed_v2"] = "true"
-            self.push_cache()
+        # EA did not answer for these: what is known from the previous session is better than nothing.
+        for oid in unique_missing:
+            if oid not in offers and (cached := self._offer_id_cache.get(oid)):
+                offers[oid] = cached
 
         return offers
 
     @staticmethod
     def _entitlement_key(e: dict) -> tuple[bool, str, str]:
         product = e.get("product") or {}
-        downloadable = not product.get("downloadable", False)
-        date = (product.get("gameProductUser") or {}).get("initialEntitlementDate", "9999")
-        slug = product.get("gameSlug", "")
-        return (downloadable, date, slug)
+        date = (product.get("gameProductUser") or {}).get("initialEntitlementDate") or "9999"
+        return (not product.get("downloadable"), str(date), str(e.get("id")))
 
     async def get_owned_games(self) -> list[Game]:
         self._check_authenticated()
@@ -489,40 +492,34 @@ class OriginPlugin(Plugin):
         games: list[Game] = []
         seen_names = set()
 
-        if offers:
-            for origin_offer_id, offer in offers.items():
-                if not isinstance(offer, dict):
+        # Sorted, so that the same copy represents a game with several entitlements on every import.
+        for e in sorted(entitlements, key=self._entitlement_key):
+            if not (offer_id := e.get("id")):
+                continue
+            product = e.get("product") or {}
+            offer = offers.get(offer_id)
+            if offer is None:
+                content_type = (product.get("baseItem") or {}).get("gameType")
+                if offer_id in self._backend_client.extra_content_ids or is_extra_content(content_type) or not product.get("name"):
                     continue
-                display_name = offer.get("displayName") or (offer.get("game_product", {}).get("name"))
-                raw_offer_id = offer.get("offerId") or str(origin_offer_id)
-                if display_name and raw_offer_id:
-                    norm_name = display_name.lower().replace("™", "").replace("®", "").strip()
-                    if norm_name in seen_names:
-                        continue
-                    seen_names.add(norm_name)
-                    games.append(Game(GameId(raw_offer_id), display_name, None, LicenseInfo(LicenseType.SinglePurchase, None)))
-        else:
-            logger.warning("get_offers returned empty — falling back to entitlement data")
-            for e in entitlements:
-                if not (offer_id := e.get("id")):
-                    continue
-                if not (display_name := (e.get("product") or {}).get("name")):
-                    continue
-                norm_name = display_name.lower().replace("™", "").replace("®", "").strip()
-                if norm_name in seen_names:
-                    continue
-                seen_names.add(norm_name)
-                games.append(Game(GameId(offer_id), display_name, None, LicenseInfo(LicenseType.SinglePurchase, None)))
-                product = e.get("product") or {}
-                self._offer_id_cache[OfferId(offer_id)] = {
+                # Not marked as fresh, so the complete offer is requested again next time.
+                offer = self._offer_id_cache[OfferId(offer_id)] = {
                     "offerId": offer_id,
-                    "displayName": display_name,
+                    "displayName": product["name"].strip(),
                     "gameSlug": product.get("gameSlug"),
                     "game_product": product,
                 }
+            display_name = (offer.get("displayName") or product.get("name") or "").strip()
+            norm_name = display_name.lower().replace("™", "").replace("®", "").strip()
+            if not display_name or norm_name in seen_names:
+                continue
+            seen_names.add(norm_name)
+            games.append(Game(GameId(offer_id), display_name, None, LicenseInfo(LicenseType.SinglePurchase, None)))
 
         logger.info("get_owned_games returning %d games", len(games))
         self._cache_manager.owned_game_ids = {game.game_id for game in games}
+        self._local_game_manager._local_games_last_update = 0
+        self._save_caches()
         return games
 
     async def prepare_achievements_context(self, game_ids: list[str]) -> AchievementsImportContext:
@@ -538,65 +535,39 @@ class OriginPlugin(Plugin):
         except Exception as e:
             logger.exception("Failed to fetch offers in batch: %s", repr(e))
 
-        slug_to_ach_set: dict[GameSlug, AchievementSet] = {}
-        unique_ach_sets: set[AchievementSet] = set()
+        offer_sets: dict[OfferId, AchievementSet] = {}
+        for offer_id in offer_ids:
+            ach_set = (self._offer_id_cache.get(offer_id) or {}).get("achievementSetOverride")
+            if ach_set:
+                offer_sets[offer_id] = AchievementSet(str(ach_set))
 
-        for game_id in game_ids:
-            try:
-                offer_id = self._offer_id_from_game_id(game_id)
-                if not (offer_data := self._offer_id_cache.get(offer_id)):
-                    continue
-                if not (slug_val := offer_data.get("gameSlug") or offer_data.get("gameNameFacetKey")):
-                    continue
-                if not (ach_set_val := offer_data.get("achievementSetOverride")):
-                    logger.debug("%s does not have any achievements.", offer_id)
-                    continue
-                game_slug = GameSlug(slug_val)
-                ach_set = AchievementSet(str(ach_set_val))
-                slug_to_ach_set[game_slug] = ach_set
-                unique_ach_sets.add(ach_set)
-            except Exception as e:
-                logger.error("Error processing game %s: %s", game_id, e)
-
-        if not slug_to_ach_set or not (persona_id := self._auth_manager.persona_id):
-            return AchievementsImportContext(owned_games=slug_to_ach_set, achievements={})
-
-        async def fetch_achievement_set(ach_set: AchievementSet):
-            set_id, ach_list = await self._backend_client.get_achievements([ach_set], persona_id)
-            return (set_id, ach_list)
-
-        try:
-            results = await asyncio.gather(
-                *(fetch_achievement_set(a) for a in unique_ach_sets),
-                return_exceptions=True
-            )
-        except Exception as e:
-            logger.error("Achievement fetch failed: %s", e)
-            results = []
+        unique_sets = list(dict.fromkeys(offer_sets.values()))
+        persona_id = self._auth_manager.persona_id
+        results = await asyncio.gather(
+            *(self._backend_client.get_achievements([a], persona_id) for a in unique_sets),
+            return_exceptions=True
+        )
 
         achievements: dict[AchievementSet, list[Achievement]] = {}
-        for result in results:
-            if isinstance(result, Exception):
-                logger.error("Failed to fetch achievement set: %s", result)
+        for ach_set, result in zip(unique_sets, results):
+            if isinstance(result, BaseException):
+                logger.error("Failed to fetch achievement set %s: %s", ach_set, repr(result))
                 continue
-            if isinstance(result, tuple) and len(result) == 2 and (set_id := result[0]):
-                achievements[AchievementSet(set_id)] = result[1] or []
+            achievements[ach_set] = result[1] or []
 
-        return AchievementsImportContext(owned_games=slug_to_ach_set, achievements=achievements)
+        return AchievementsImportContext(owned_games=offer_sets, achievements=achievements)
 
     async def get_unlocked_achievements(self, game_id: str, context: AchievementsImportContext) -> list[Achievement]:
-        try:
-            offer_id = self._offer_id_from_game_id(game_id)
-            if not (offer := self._offer_id_cache.get(offer_id)):
-                return []
-            if not (slug_val := offer.get("gameSlug") or offer.get("gameNameFacetKey")):
-                return []
-            game_slug = GameSlug(slug_val)
-            if not (ach_set := context.owned_games.get(game_slug)):
-                return []
-            return context.achievements.get(ach_set, [])
-        except Exception:
+        offer_id = self._offer_id_from_game_id(game_id)
+        if offer_id not in self._offer_id_cache:
+            raise UnknownBackendResponse()
+        ach_set = context.owned_games.get(offer_id)
+        if ach_set is None:
             return []
+        if ach_set not in context.achievements:
+            # An empty list would tell Galaxy that nothing is unlocked.
+            raise BackendError()
+        return context.achievements[ach_set]
 
     async def get_subscriptions(self) -> list[Subscription]:
         self._check_authenticated()
@@ -631,7 +602,8 @@ class OriginPlugin(Plugin):
             cached = self._game_time_cache.get(offer_id)
             if cached is None or normalize_last_played_time(cached.last_played_time) is None:
                 return None
-            return cached if _lastplayed_time <= cached.last_played_time else None
+            # The subscription and the purchased copy share the entry, but not the id.
+            return dataclasses.replace(cached, game_id=_game_id) if _lastplayed_time <= cached.last_played_time else None
 
         if cached := get_cached(game_id, lastplayed_time):
             return cached
@@ -650,9 +622,9 @@ class OriginPlugin(Plugin):
             logger.exception("Failed to fetch offers in batch: %s", repr(e))
 
         game_slugs = [
-            GameSlug(self._offer_id_cache[oid]["gameSlug"])
-            for oid in offer_ids
-            if oid in self._offer_id_cache and "gameSlug" in self._offer_id_cache[oid]
+            GameSlug(slug) for slug in dict.fromkeys(
+                (self._offer_id_cache.get(oid) or {}).get("gameSlug") for oid in offer_ids
+            ) if slug
         ]
 
         try:
@@ -693,7 +665,7 @@ class OriginPlugin(Plugin):
 
     def game_times_import_complete(self):
         if self._persistent_cache_updated:
-            self.push_cache()
+            self._save_caches()
             self._persistent_cache_updated = False
 
     async def get_friends(self) -> list[UserInfo]:
@@ -718,7 +690,7 @@ class OriginPlugin(Plugin):
                 raise
 
             friend_list = [
-                UserInfo(user_id=str(uid), user_name=str(uname), avatar_url=str(url))
+                UserInfo(user_id=str(uid), user_name=str(uname), avatar_url=url)
                 for uid, (uname, url) in friends.items()
             ]
 
@@ -748,19 +720,22 @@ class OriginPlugin(Plugin):
         logger.info("Opening %s", uri)
         webbrowser.open(uri)
 
-    async def launch_game(self, game_id: str):
+    async def _launch_id(self, game_id: str) -> str:
         offer_id = self._offer_id_from_game_id(game_id)
         offer = self._offer_id_cache.get(offer_id)
+        if offer is None and self._auth_manager.is_authenticated():
+            offer = (await self._get_offers([offer_id])).get(offer_id)
         if offer is None:
-            logger.exception("Internal cache out of sync")
+            logger.error("Offer %s is unknown", offer_id)
             raise UnknownError()
+        # The EA app accepts both ids; some offers have no content id.
+        return offer.get("contentId") or offer_id
 
-        master_title_id: MasterTitleId = offer["contentId"]
-        uri = (
-            f"origin2://game/launch?offerIds={master_title_id}"
-            if is_uri_handler_installed("origin2")
-            else "https://www.ea.com/ea-app"
-        )
+    async def launch_game(self, game_id: str):
+        if is_uri_handler_installed("origin2"):
+            uri = f"origin2://game/launch?offerIds={await self._launch_id(game_id)}"
+        else:
+            uri = "https://www.ea.com/ea-app"
         self._open_uri(uri)
 
     async def install_game(self, game_id: str):
@@ -777,11 +752,7 @@ class OriginPlugin(Plugin):
         if game_id.endswith("subscription") and offer_id not in self._offer_id_cache:
             uri = await get_subscription_game_store_uri(offer_id)
         elif is_uri_handler_installed("origin2"):
-            offer = self._offer_id_cache.get(offer_id)
-            if offer is None:
-                logger.exception("Internal cache out of sync")
-                raise UnknownError()
-            uri = f"origin2://game/launch?offerIds={offer['contentId']}&autoDownload=1"
+            uri = f"origin2://game/launch?offerIds={await self._launch_id(game_id)}&autoDownload=1"
         else:
             uri = "https://www.ea.com/ea-app"
 
@@ -805,150 +776,84 @@ class OriginPlugin(Plugin):
             logger.exception("Failed to update stored cookies")
 
     async def get_local_games(self) -> list[LocalGame]:
-        if not self._offer_id_cache:
-            if self._auth_manager.is_authenticated() and self._http_client.is_access_token_valid():
-                try:
-                    entitlements = await self._backend_client.get_entitlements()
-                    offer_ids = [OfferId(e["id"]) for e in entitlements if e.get("id")]
-                    if offer_ids:
-                        await self._get_offers(offer_ids)
-                except Exception as e:
-                    logger.debug("Synchronous offers prefetch failed: %s", e)
-            else:
-                self._schedule_offers_prefetch()
-
-        if self._local_game_manager._local_games_update_in_progress:
-            logger.debug("Local games update in progress, returning cached values")
-            return self._local_game_manager._local_games if isinstance(self._local_game_manager._local_games, list) else []
-
-        loop = asyncio.get_running_loop()
-        try:
-            self._local_game_manager._local_games_update_in_progress = True
-            local_games = await loop.run_in_executor(None, partial(self._local_game_manager.update_local_games))
-            self._local_game_manager._local_games_last_update = int(time.time())
-            self._local_game_manager._local_games = local_games
+        manager = self._local_game_manager
+        # Waits for a scan in progress: an unfinished result would mark every game as not installed.
+        async with manager.scan_lock:
+            local_games = await asyncio.get_running_loop().run_in_executor(None, manager.update_local_games)
+            manager._local_games_last_update = int(time.time())
+            manager._local_games = local_games
             return local_games
-        finally:
-            self._local_game_manager._local_games_update_in_progress = False
 
     def handle_local_game_update_notifications(self):
-        if not self._auth_manager.is_authenticated() or not self._http_client.is_access_token_valid():
+        manager = self._local_game_manager
+        if not self._auth_manager.is_authenticated():
             return
-        if not self._offer_id_cache:
-            self._schedule_offers_prefetch()
+        if self._cache_manager.owned_game_ids is None or not self._offer_id_cache:
+            if time.time() - self._last_offers_prefetch >= 60:
+                self._schedule_offers_prefetch()
             return
-        if self._local_game_manager._local_games_update_in_progress:
-            logger.debug("Local games update in progress, skipping")
-            return
-        if not self._local_game_manager.should_update_cache():
-            logger.debug("Local games cache is fresh")
+        if manager.scan_lock.locked() or not manager.should_update_cache():
             return
 
         async def notify_local_games_changed():
-            try:
-                self._local_game_manager._local_games_update_in_progress = True
-                loop = asyncio.get_running_loop()
-                notify_list = await loop.run_in_executor(None, partial(self._local_game_manager.get_local_game_status))
-                self._local_game_manager._local_games_last_update = int(time.time())
-                for local_games_notify in notify_list:
-                    self.update_local_game_status(local_games_notify)
-            finally:
-                self._local_game_manager._local_games_update_in_progress = False
+            async with manager.scan_lock:
+                try:
+                    changes = await asyncio.get_running_loop().run_in_executor(None, manager.get_local_game_status)
+                except Exception:
+                    logger.exception("Failed to scan the installed games")
+                    return
+                finally:
+                    manager._local_games_last_update = int(time.time())
+                for local_game in changes:
+                    self.update_local_game_status(local_game)
 
-        asyncio.create_task(notify_local_games_changed())
+        manager._local_games_last_update = int(time.time())
+        self._scan_task = asyncio.create_task(notify_local_games_changed())
 
-    async def prepare_local_size_context(self, game_ids: list[str]) -> dict[str, pathlib.PurePath]:
-        if not IS_WINDOWS:
-            return {}
+    async def prepare_local_size_context(self, game_ids: list[str]) -> dict[str, str]:
+        def find_folders(offers: dict) -> dict[str, str]:
+            folders = {}
+            for game_id in game_ids:
+                offer_id = self._offer_id_from_game_id(game_id)
+                try:
+                    folder = find_installation(offers.get(offer_id) or {}, get_install_check(offer_id, offers))
+                except Exception as e:
+                    logger.warning("Install check of %s failed: %s", offer_id, repr(e))
+                    continue
+                if folder:
+                    folders[game_id] = folder
+            return folders
 
-        game_id_manifest_map: dict[str, pathlib.PurePath] = {}
-        for game_id in game_ids:
-            game = self._offer_id_cache.get(self._offer_id_from_game_id(game_id))
-            if not game:
-                continue
+        return await asyncio.get_running_loop().run_in_executor(None, find_folders, dict(self._offer_id_cache))
 
-            path = game.get("installCheckOverride") or game.get("executePathOverride")
-            if not path or not path.startswith("[") or "]" not in path:
-                continue
-
-            try:
-                parsed_expr = parse_registry_expression(path)
-                manifest_path: pathlib.Path | None = None
-
-                if parsed_expr:
-                    hive, key_path, value_name, tail = parsed_expr
-                    if tail:
-                        resolved = resolve_registry_expression(path)
-                        if resolved:
-                            resolved_path = pathlib.Path(resolved)
-                            base_dir = resolved_path if resolved_path.is_dir() else resolved_path.parent
-                            manifest_path = base_dir / "Support" / "mnfst.txt"
-                    else:
-                        install_location = RegistryManager.get_registry_value(hive, key_path, value_name)
-                        if install_location:
-                            manifest_path = pathlib.Path(install_location) / "Support" / "mnfst.txt"
-                else:
-                    head = path.split("]", 1)[0] + "]"
-                    install_location = resolve_registry_expression(head)
-                    if install_location:
-                        manifest_path = pathlib.Path(install_location) / "Support" / "mnfst.txt"
-
-                if manifest_path is not None:
-                    game_id_manifest_map[str(game_id)] = manifest_path
-            except Exception as e:
-                logger.error("Error processing registry path for %s: %s", game_id, e)
-
-        return game_id_manifest_map
-
-    async def get_local_size(self, game_id: str, context: dict[str, pathlib.PurePath]) -> int | None:
-        try:
-            return parse_total_size(str(context[game_id]))
-        except (FileNotFoundError, KeyError):
+    async def get_local_size(self, game_id: str, context: dict[str, str]) -> int | None:
+        if not (folder := context.get(game_id)):
             return None
+        return await asyncio.get_running_loop().run_in_executor(None, folder_size, folder)
 
     def handshake_complete(self):
-        def game_time_decoder(cache: dict) -> dict[OfferId, GameTime]:
-            for key in list(cache):
-                if "@" in key:
-                    del cache[key]
-            return {
-                game_id: GameTime(
-                    entry["game_id"], entry["time_played"],
-                    normalize_last_played_time(entry.get("last_played_time")),
-                )
-                for game_id, entry in cache.items()
-                if entry and game_id
-            }
-
-        def safe_decode(cache, key: str, decoder: Callable | None):
-            if not cache:
-                return {}
+        def load(key: str) -> Any:
+            raw = self.persistent_cache.get(key)
             try:
-                data = json.loads(cache) if isinstance(cache, str) else cache
-                decoded = decoder(data) if decoder else data
-                
-                if key == "offers" and isinstance(decoded, dict):
-                    self._offer_id_cache = {OfferId(k): v for k, v in decoded.items() if k}
-                elif key == "game_time" and isinstance(decoded, dict):
-                    self._game_time_cache = decoded
-                    
-                return decoded
-            except Exception:
-                logger.exception("Failed to decode persistent '%s' cache", key)
-                return {}
+                return json.loads(raw) if isinstance(raw, str) else raw
+            except ValueError:
+                logger.warning("The stored '%s' cache is damaged, ignoring it", key)
+                return None
 
-        for key, decoder in {"offers": None, "game_time": game_time_decoder}.items():
-            decoded = safe_decode(self.persistent_cache.get(key), key, decoder)
-            if key == "game_time" and isinstance(decoded, dict):
-                # GameTime is a dataclass and not JSON serializable on its own -
-                # convert entries to plain dicts before dumping.
-                serializable = {
-                    k: (dataclasses.asdict(v) if dataclasses.is_dataclass(v) and not isinstance(v, type) else v)
-                    for k, v in decoded.items()
-                }
-                self.persistent_cache[key] = json.dumps(serializable)
-            else:
-                self.persistent_cache[key] = json.dumps(decoded)
+        offers = load("offers")
+        if isinstance(offers, dict):
+            self._offer_id_cache = {OfferId(k): v for k, v in offers.items() if k and isinstance(v, dict)}
+
+        times = load("game_time")
+        for offer_id, entry in (times.items() if isinstance(times, dict) else ()):
+            if "@" not in offer_id and isinstance(entry, dict) and entry.get("game_id"):
+                self._game_time_cache[OfferId(offer_id)] = GameTime(
+                    entry["game_id"], entry.get("time_played"), normalize_last_played_time(entry.get("last_played_time"))
+                )
+
+        owned = load("owned_games")
+        if isinstance(owned, list):
+            self._cache_manager.owned_game_ids = {str(game_id) for game_id in owned}
 
         self._http_client.load_lats_from_cache(self.persistent_cache.get("lats"))
         self._http_client.set_save_lats_callback(self._save_lats)

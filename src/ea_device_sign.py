@@ -28,6 +28,8 @@ from typing import Any, Final
 
 logger = logging.getLogger(__name__)
 
+_NO_WINDOW: Final = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 def fnv1a_hash(data: bytes) -> int:
     value = 0xcbf29ce484222325
@@ -214,7 +216,7 @@ class DeviceInfo:
                         "-ExecutionPolicy", "Bypass",
                         "-File", str(ps_script),
                     ],
-                    capture_output=True, timeout=15,
+                    capture_output=True, timeout=15, creationflags=_NO_WINDOW,
                     text=True, encoding="utf-8", errors="ignore",
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
@@ -391,7 +393,7 @@ class DeviceInfo:
                     "-ExecutionPolicy", "Bypass",
                     "-Command", ps_cmd,
                 ],
-                capture_output=True, timeout=15,
+                capture_output=True, timeout=15, creationflags=_NO_WINDOW,
                 text=True, encoding="utf-8", errors="ignore",
             )
             if proc.returncode == 0 and proc.stdout.strip():
@@ -558,13 +560,14 @@ def decode_jwt_user(token: str) -> tuple[str, str, str]:
         if rem:
             payload += "=" * (4 - rem)
         nexus = json.loads(base64.urlsafe_b64decode(payload))["nexus"]
+        personas = nexus.get("psif") or [{}]
         return (
-            nexus.get("pid",  ""),
-            nexus.get("psid", ""),
-            nexus.get("psif", [{}])[0].get("dis", ""),
+            str(nexus.get("pid") or ""),
+            str(nexus.get("psid") or ""),
+            str(personas[0].get("dis") or ""),
         )
     except Exception as exc:
-        logger.error("JWT decode failed: %s", exc)
+        logger.info("The access token carries no identity: %s", type(exc).__name__)
         return "", "", ""
 
 

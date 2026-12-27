@@ -4,6 +4,26 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.0.7.1-64bit
+
+Unofficial modified version. The external updater entry is removed so that the original release does not replace it.
+
+### Fixed in Version 2.0.7.1-64bit
+
+- **Session:** starting without network, or while EA is down, no longer discards the login. Only a token that EA rejects opens the login window.
+- **Session:** requests that find an expired token at the same time renew it once, instead of invalidating each other's refresh token. Expired tokens are renewed before the request.
+- **Session:** a session that EA closes while Galaxy is running is reported, and an access token without identity falls back to the EA service instead of an empty user.
+- **Login:** the device signature no longer blocks the plugin while Windows answers.
+- **Library:** offers that fail to load no longer hide their games; add-ons are not listed as games when EA fails; null types do not discard a whole batch; the copy that represents a duplicated game is always the same; line breaks are removed from titles.
+- **HTTP:** responses are no longer reused for five minutes, which hid new purchases and made the friend list retries useless.
+- **Achievements:** sets are kept per edition, one achievement without date does not discard the rest, and a failed request is not reported as "nothing unlocked".
+- **Friends and subscriptions:** friends without avatar, accounts without subscriptions and subscriptions without end date are accepted. Subscription games without id are skipped.
+- **Installed games:** leftover folders are not reported as installed; a running game is recognised by its folder, not by one executable name; detection continues with an expired token; editions without an install check use the one of their sibling.
+- **Installed size:** measured from the game folder. It was always 0 for current games.
+- **Launch:** games without content id, or not yet in the cache, can be launched.
+- **Cache:** offers, play time and owned games are really stored between sessions.
+
+---
 ## Version 2.0.7-64bit
 
 ### Fixed in Version 2.0.7-64bit
