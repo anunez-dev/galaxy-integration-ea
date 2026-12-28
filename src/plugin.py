@@ -752,7 +752,9 @@ class OriginPlugin(Plugin):
         if game_id.endswith("subscription") and offer_id not in self._offer_id_cache:
             uri = await get_subscription_game_store_uri(offer_id)
         elif is_uri_handler_installed("origin2"):
-            uri = f"origin2://game/launch?offerIds={await self._launch_id(game_id)}&autoDownload=1"
+            # The EA app has no download command: "autoDownload" was only known to Origin, and launching
+            # a game that is not installed shows an error. This opens the page with the download button.
+            uri = f"origin2://library/open?offerIds={offer_id}"
         else:
             uri = "https://www.ea.com/ea-app"
 

@@ -21,6 +21,7 @@ Unofficial modified version. The external updater entry is removed so that the o
 - **Installed games:** leftover folders are not reported as installed; a running game is recognised by its folder, not by one executable name; detection continues with an expired token; editions without an install check use the one of their sibling; games that are not installed are no longer announced at every start.
 - **Installed size:** measured from the game folder. It was always 0 for current games.
 - **Launch:** games without content id, or not yet in the cache, can be launched.
+- **Install:** opens the page of the game in the EA app, with its download button, instead of the "Game not installed" error.
 - **Cache:** offers, play time and owned games are really stored between sessions.
 
 ---

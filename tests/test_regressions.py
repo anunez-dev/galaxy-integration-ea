@@ -185,6 +185,10 @@ class Local(Base):
         self.p._offer_id_cache['a'] = offer('a', contentId=None); self.p._open_uri = MagicMock()
         with patch.object(pl, 'is_uri_handler_installed', return_value=True): await self.p.launch_game('a')
         self.p._open_uri.assert_called_once_with('origin2://game/launch?offerIds=a')
+    async def test_install_opens_the_page_of_the_game(self):
+        self.p._open_uri = MagicMock()
+        with patch.object(pl, 'is_uri_handler_installed', return_value=True): await self.p.install_game('a')
+        self.p._open_uri.assert_called_once_with('origin2://library/open?offerIds=a')
     async def test_launch_with_empty_cache(self):
         self.p._offer_id_cache.clear(); self.b.get_offers = AsyncMock(return_value={'a': offer('a')}); self.p._open_uri = MagicMock()
         with patch.object(pl, 'is_uri_handler_installed', return_value=True): await self.p.launch_game('a')
