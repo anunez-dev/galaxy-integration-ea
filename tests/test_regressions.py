@@ -193,4 +193,8 @@ class Local(Base):
         self.p._offer_id_cache.clear(); self.b.get_offers = AsyncMock(return_value={'a': offer('a')}); self.p._open_uri = MagicMock()
         with patch.object(pl, 'is_uri_handler_installed', return_value=True): await self.p.launch_game('a')
         self.p._open_uri.assert_called_once_with('origin2://game/launch?offerIds=ca')
+class Features(Base):
+    async def test_subscriptions_are_not_reported(self):
+        names = {getattr(f, 'value', f) for f in self.p.features}; self.assertFalse([n for n in names if 'Subscription' in n]); self.assertIn('ImportOwnedGames', names)
+
 if __name__ == '__main__': unittest.main()

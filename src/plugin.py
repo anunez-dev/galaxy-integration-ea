@@ -58,7 +58,7 @@ IS_WINDOWS = platform.system().lower() == "windows"
 OFFERS_FETCH_BATCH_SIZE = 16
 FRIENDS_IMPORT_RETRY_DELAYS = (0, 1.5, 3)
 
-from galaxy.api.consts import LicenseType, Platform
+from galaxy.api.consts import Feature, LicenseType, Platform
 from galaxy.api.errors import AccessDenied, AuthenticationRequired, BackendError, UnknownBackendResponse, UnknownError
 from galaxy.api.plugin import create_and_run_plugin, Plugin
 from galaxy.api.types import (
@@ -245,7 +245,20 @@ class LocalGameManager:
         )
 
 
+# Set to True to list the games of the store's subscription service (needs a restart of Galaxy).
+# Galaxy sends an empty update to GOG after every check of an inactive subscription. GOG does not answer it, which
+# blocks the synchronization of all platforms for about five minutes each time.
+REPORT_SUBSCRIPTIONS = False
+
+
 class OriginPlugin(Plugin):
+    @property
+    def features(self):
+        features = super().features
+        if not REPORT_SUBSCRIPTIONS:
+            features = [f for f in features if f not in (Feature.ImportSubscriptions, Feature.ImportSubscriptionGames)]
+        return features
+
     def __init__(self, reader, writer, token):
         super().__init__(Platform.Origin, __version__, reader, writer, token)
 

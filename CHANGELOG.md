@@ -4,6 +4,12 @@ All notable changes to this plugin will be documented in this file.
 
 ---
 
+## Version 2.0.7.2-64bit
+
+- **Synchronization:** the plugin no longer reports the subscription service. With an inactive subscription, every check made Galaxy send an empty update that blocks the synchronization with GOG for about five minutes. Set `REPORT_SUBSCRIPTIONS` in `plugin.py` to True to enable it again.
+
+---
+
 ## Version 2.0.7.1-64bit
 
 Unofficial modified version. The external updater entry is removed so that the original release does not replace it.
